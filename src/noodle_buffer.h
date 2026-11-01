@@ -25,6 +25,9 @@ typedef struct NoodleBuffer {
 
 void noodle_buffer_init(NoodleBuffer *buf);
 NoodleData *noodle_buffer_require(NoodleBuffer *buf, size_t required_elements);
+// Attach caller-owned SRAM without any arena allocation. Never freed by Noodle.
+// Requires capacity >= every later noodle_buffer_require() request.
+int noodle_buffer_bind_external(NoodleBuffer *buf, NoodleData *data, size_t capacity);
 void noodle_buffer_free(NoodleBuffer *buf);
 size_t noodle_buffer_capacity(const NoodleBuffer *buf);
 size_t noodle_buffer_capacity_bytes(const NoodleBuffer *buf);

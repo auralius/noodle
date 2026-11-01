@@ -20,6 +20,7 @@
 #endif
 
 #define NOODLE_BUFFER_ARENA_COOKIE 0x4E424146u /* "NBAF" */
+#define NOODLE_BUFFER_EXTERNAL_COOKIE 0x4E424158u /* "NBAX" */
 
 typedef struct {
   uint8_t *data;
@@ -160,10 +161,21 @@ void noodle_buffer_init(NoodleBuffer *buf) {
   noodle_buffer_register(buf);
 }
 
+int noodle_buffer_bind_external(NoodleBuffer *buf, NoodleData *data, size_t capacity) {
+  if(!buf || !data || !capacity)return 0;
+  if(noodle_buffer_is_registered(buf))noodle_buffer_free(buf);
+  buf->data=data;buf->capacity=capacity;
+  buf->_arena_offset_bytes=0;buf->_arena_prev=NULL;buf->_arena_next=NULL;
+  buf->_arena_cookie=NOODLE_BUFFER_EXTERNAL_COOKIE;
+  return 1;
+}
+
 NoodleData *noodle_buffer_require(NoodleBuffer *buf, size_t required_elements) {
   if (!buf || required_elements == 0) return NULL;
 
   if (!noodle_buffer_is_registered(buf)) {
+    if(buf->_arena_cookie==NOODLE_BUFFER_EXTERNAL_COOKIE)
+      return buf->capacity>=required_elements ? buf->data : NULL;
     noodle_buffer_arena_ensure_started();
     noodle_buffer_register(buf);
   }

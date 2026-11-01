@@ -47,6 +47,9 @@ NoodleData *noodle_i8_tensor_require_vector(NoodleTensor *t, uint16_t N,
 
 // Integer arithmetic and boundary conversion helpers.
 int8_t noodle_i8_clamp(int32_t x);
+// TFLite INT8 average pooling: round mean of raw signed quantized values,
+// ties away from zero. Pool input and output share quantization parameters.
+int8_t noodle_i8_average_pool_raw(int32_t sum, int32_t count);
 int32_t noodle_i8_saturating_rounding_doubling_high_mul(int32_t a, int32_t b);
 int32_t noodle_i8_rounding_divide_by_pot(int32_t x, int exponent);
 int32_t noodle_i8_multiply_by_quantized_multiplier(int32_t x,
@@ -65,6 +68,12 @@ int32_t noodle_activation_min_relu(float output_scale,
                                    int32_t output_zero_point);
 int32_t noodle_read_i32(NDL_File &f);
 void noodle_write_i32(NDL_File &f, int32_t value);
+
+// Optional AVR/SdFat scratch for the single-handle, bounded-memory path.
+// Caller retains ownership, and must avoid aliases to active tensor data until
+// an operator completes. Only used when NOODLE_INT8_AVR_LOW_MEMORY is defined.
+void noodle_i8_avr_bind_scratch(int8_t *filter, uint16_t filter_bytes,
+                                uint8_t *io, uint8_t io_bytes);
 
 // Internal full-int8 layer kernels. Public wrappers keep the old Noodle API.
 uint16_t noodle_i8_conv2d(NoodleTensor *input, const Conv &layer,
@@ -131,6 +140,11 @@ uint16_t noodle_i8_lut(NoodleTensor *input, const int8_t lut[256],
 uint16_t noodle_i8_softmax(NoodleTensor *input,
                            const NoodleI8SoftmaxLUT &lut,
                            NoodleTensor *output);
+// Same quantized Softmax formula with the 256-entry LUT in AVR PROGMEM.
+// No 512-byte stack allocation; caller supplies the flash-resident table.
+uint16_t noodle_i8_softmax_progmem(NoodleTensor *input,
+                                    const uint16_t *lut_progmem,
+                                    float input_scale, NoodleTensor *output);
 void noodle_build_softmax_lut(float input_scale, uint16_t exp_q15[256]);
 void noodle_build_sigmoid_lut(float input_scale, int32_t input_zero_point,
                               int8_t output_lut[256]);

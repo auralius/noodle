@@ -219,6 +219,7 @@ struct Conv {
 #if defined(NOODLE_USE_INT8)
   const char *multiplier_fn = nullptr;  ///< int32 per-output-channel multiplier file.
   const char *shift_fn = nullptr;       ///< int32 per-output-channel shift file.
+  const char *metadata_fn = nullptr; ///< Optional packed [bias,mult,shift] int32 LE per output, 12B/channel.
   float input_scale = 1.0f;
   float output_scale = 1.0f;
   int32_t input_zero_point = 0;

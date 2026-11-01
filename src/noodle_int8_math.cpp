@@ -33,6 +33,15 @@ int8_t noodle_i8_clamp(int32_t x) {
   return static_cast<int8_t>(x);
 }
 
+// TFLite reference/optimized integer AvgPool accumulates raw INT8 values.
+// Rounding after zero-point subtraction changes half-way tie results.
+int8_t noodle_i8_average_pool_raw(int32_t sum, int32_t count) {
+  if (count <= 0) return 0;  // Internal callers always provide a valid window.
+  const int32_t result = sum > 0 ? (sum + count / 2) / count
+                                 : (sum - count / 2) / count;
+  return noodle_i8_clamp(result);
+}
+
 int32_t noodle_i8_saturating_rounding_doubling_high_mul(int32_t a, int32_t b) {
   if (a == INT32_MIN && b == INT32_MIN) return INT32_MAX;
   const int64_t ab = static_cast<int64_t>(a) * static_cast<int64_t>(b);
@@ -327,10 +336,9 @@ uint16_t noodle_i8_pool2d(NoodleTensor *input, const NoodleI8Pool &pool,
           int32_t sum = 0;
           for (uint16_t ky = 0; ky < pool.M; ++ky)
             for (uint16_t kx = 0; kx < pool.M; ++kx)
-              sum += static_cast<int32_t>(src[static_cast<uint32_t>(y0 + ky) * input->W + x0 + kx]) - input->zero_point;
+              sum += static_cast<int32_t>(src[static_cast<uint32_t>(y0 + ky) * input->W + x0 + kx]);
           const int32_t n = static_cast<int32_t>(pool.M) * pool.M;
-          const int32_t rounded = sum >= 0 ? (sum + n / 2) / n : (sum - n / 2) / n;
-          out[static_cast<uint32_t>(oy) * Wo + ox] = noodle_i8_clamp(rounded + input->zero_point);
+          out[static_cast<uint32_t>(oy) * Wo + ox] = noodle_i8_average_pool_raw(sum, n);
         }
       }
     }
@@ -358,10 +366,9 @@ uint16_t noodle_i8_pool1d(NoodleTensor *input, const NoodleI8Pool &pool,
         out[o] = v;
       } else {
         int32_t sum = 0;
-        for (uint16_t k = 0; k < pool.M; ++k) sum += static_cast<int32_t>(src[base + k]) - input->zero_point;
+        for (uint16_t k = 0; k < pool.M; ++k) sum += static_cast<int32_t>(src[base + k]);
         const int32_t n = pool.M;
-        const int32_t rounded = sum >= 0 ? (sum + n / 2) / n : (sum - n / 2) / n;
-        out[o] = noodle_i8_clamp(rounded + input->zero_point);
+        out[o] = noodle_i8_average_pool_raw(sum, n);
       }
     }
   }
@@ -513,6 +520,40 @@ uint16_t noodle_i8_softmax(NoodleTensor *input,
     int32_t p = static_cast<int32_t>(num / sum);
     if (p > 255) p = 255;
     dst[i] = static_cast<int8_t>(p - 128);
+  }
+  return input->C;
+}
+
+uint16_t noodle_i8_softmax_progmem(NoodleTensor *input,
+                                    const uint16_t *lut_progmem,
+                                    float input_scale,NoodleTensor *output) {
+  if (!input || !output || !lut_progmem || !input->buffer.data ||
+      input->rank!=NOODLE_TENSOR_1D || input->W!=1 || !input->C ||
+      !q_scale_equal(input->scale,input_scale))return 0;
+  int8_t *dst=noodle_i8_tensor_require_vector(output,input->C,1.0f/256.0f,-128);
+  if(!dst)return 0;
+  int8_t maxv=input->buffer.data[0];
+  for(uint16_t i=1;i<input->C;++i)if(input->buffer.data[i]>maxv)maxv=input->buffer.data[i];
+  uint32_t total=0;
+  for(uint16_t i=0;i<input->C;++i){
+    uint8_t d=(uint8_t)((int16_t)maxv-input->buffer.data[i]);
+#if defined(__AVR__)
+    total+=pgm_read_word(lut_progmem+d);
+#else
+    total+=lut_progmem[d];
+#endif
+  }
+  if(!total)return 0;
+  for(uint16_t i=0;i<input->C;++i){
+    uint8_t d=(uint8_t)((int16_t)maxv-input->buffer.data[i]);
+#if defined(__AVR__)
+    uint16_t e=pgm_read_word(lut_progmem+d);
+#else
+    uint16_t e=lut_progmem[d];
+#endif
+    uint32_t value=((uint32_t)e*256u+total/2u)/total;
+    if(value>255u)value=255u;
+    dst[i]=(int8_t)((int16_t)value-128);
   }
   return input->C;
 }

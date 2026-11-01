@@ -18,19 +18,8 @@
 // call frames. This intentionally limits the active stack footprint on
 // memory-constrained AVR boards; it is not a user-selectable build option.
 
-// Temporary AVR-only FCN progress trace. Compiled away unless explicitly enabled.
-// Does not change tensor placement or parameter I/O order.
-#if defined(__AVR__) && defined(NOODLE_INT8_FCN_PROGRESS) && NOODLE_INT8_FCN_PROGRESS
-#include <Arduino.h>
-#define NDL_FCN_MARK(what, neuron) do { \
-  Serial.print(F("DBG NDL ")); \
-  Serial.write((char)(what)); \
-  Serial.write(' '); \
-  Serial.println((unsigned int)(neuron)); \
-} while (0)
-#else
+// Noodle operators are silent. Error diagnostics belong to the application.
 #define NDL_FCN_MARK(what, neuron) ((void)0)
-#endif
 
 // Optional, 1-byte INT8 FCN failure trace for memory-constrained boards.
 // Enabled only for builds with -D NOODLE_INT8_FCN_DEBUG=1.
@@ -877,6 +866,209 @@ static int32_t q_fused_pw_row_dot(const int8_t *rows,
 }
 #endif
 
+// AVR SdFat reference implementation: one live NDL_File object at a time.
+// This belongs to the Noodle runtime (not the generated application). It
+// trades repeated opens for a predictable SRAM footprint and uses the same
+// quantization and pooling helpers as the generic Noodle operator.
+#if defined(NOODLE_USE_SDFAT) && defined(NOODLE_INT8_AVR_LOW_MEMORY) && NOODLE_INT8_AVR_LOW_MEMORY
+static int8_t *q_avr_filter = nullptr;
+static uint16_t q_avr_filter_bytes = 0;
+static uint8_t *q_avr_io = nullptr;
+static uint8_t q_avr_io_bytes = 0;
+
+// Operators are deliberately silent; application-level UART owns reporting.
+#define NDL_AVR_CONV_BEGIN(ch,w) ((void)0)
+#define NDL_AVR_CONV_PROGRESS(ch,n,row,w,col) ((void)0)
+#define NDL_AVR_CONV_STEP(s) ((void)0)
+#define NDL_AVR_FCN_BEGIN(n) ((void)0)
+#define NDL_AVR_FCN_PROGRESS(ch,n) ((void)0)
+
+void noodle_i8_avr_bind_scratch(int8_t *filter, uint16_t filter_bytes,
+                               uint8_t *io, uint8_t io_bytes) {
+  q_avr_filter = filter;
+  q_avr_filter_bytes = filter_bytes;
+  q_avr_io = io;
+  q_avr_io_bytes = io_bytes;
+}
+
+static bool q_avr_seek(NDL_File &f, uint32_t off) {
+  return f.seekSet(off);
+}
+static int32_t q_avr_le32(const uint8_t *p) {
+  uint32_t u=(uint32_t)p[0]|((uint32_t)p[1]<<8)|
+             ((uint32_t)p[2]<<16)|((uint32_t)p[3]<<24);
+  return (u<=INT32_MAX) ? (int32_t)u : -1-(int32_t)(~u);
+}
+static bool q_avr_read_at(NDL_File &f, const char *name, uint32_t offset,
+                          uint8_t *dst, size_t count) {
+  if (!noodle_fs_open_read_into(f,name)) return false;
+  bool ok=q_avr_seek(f,offset) && noodle_read_raw(f,dst,count)==count;
+  f.close(); return ok;
+}
+
+static bool q_avr_write_at(NDL_File &f, const char *name, uint32_t offset,
+                           const uint8_t *src, size_t n) {
+  if (!noodle_fs_open_write_existing_into(f,name)) return false;
+  const bool ok=q_avr_seek(f,offset) && noodle_write_raw(f,src,n)==n;
+  f.close(); return ok;
+}
+
+static bool q_avr_conv_pixel(NDL_File &src, const NoodleTensor *input,
+                             const Conv &l, uint16_t pad,
+                             uint16_t oy, uint16_t ox,
+                             int32_t bias, int32_t mul, int32_t shift,
+                             int8_t *q) {
+  int32_t dot=0;
+  for(uint16_t ic=0;ic<input->C;++ic){
+    for(uint16_t ky=0;ky<l.K;++ky){
+      const int32_t iy=(int32_t)oy*l.S+ky-pad;
+      if(iy<0||iy>=input->W)continue;
+      // Consecutive kernel pixels share one SD seek.
+      int32_t ix0=(int32_t)ox*l.S-pad;
+      int32_t start=ix0<0?0:ix0;
+      int32_t end=ix0+l.K;
+      if(end>input->W)end=input->W;
+      if(start>=end)continue;
+      const uint32_t pos=((uint32_t)ic*input->W+(uint16_t)iy)*input->W+(uint16_t)start;
+      if(!q_avr_seek(src,pos))return false;
+      for(int32_t ix=start;ix<end;++ix){
+        int v=src.read(); if(v<0)return false;
+        const uint16_t wi=((ic*l.K+ky)*l.K+(uint16_t)(ix-ix0));
+        dot+=((int32_t)(int8_t)(uint8_t)v-l.input_zero_point)*q_avr_filter[wi];
+      }
+    }
+  }
+  // q_apply_output expects the bias to have been added before requantization.
+  const int64_t total=(int64_t)dot+bias;
+  const int32_t acc=total>INT32_MAX?INT32_MAX:(total<INT32_MIN?INT32_MIN:(int32_t)total);
+  *q=(int8_t)q_apply_output(acc,mul,shift,l.output_zero_point,
+                              l.activation_min,l.activation_max);
+  return true;
+}
+static uint16_t q_avr_fused_conv(NoodleTensor *input, const Conv &l,
+                                  const NoodleI8Pool &pool, NoodleTensor *out) {
+  if(!input||!out||input==out||!input->file_path||!out->file_path||
+     !l.weight_fn||!l.metadata_fn||!l.O||!pool.M||!pool.T||
+     !q_avr_filter||!q_avr_io||!q_avr_io_bytes||
+     input->rank!=NOODLE_TENSOR_2D||
+     !q_input_matches(input,l.input_scale,l.input_zero_point)||
+     strcmp(input->file_path,out->file_path)==0)return 0;
+  QGeom g;
+  if(!q_conv_geom(input->W,l.K,l.P,l.S,&g)||g.V<pool.M)return 0;
+  const uint16_t outW=(g.V-pool.M)/pool.T+1;
+  const uint32_t n=(uint32_t)input->C*l.K*l.K;
+  if(!n||n>q_avr_filter_bytes)return 0;
+  NDL_File f; // One live handle at a time, regardless of layer width.
+  if(!noodle_fs_prepare_output_into(f,out->file_path,
+       (uint32_t)l.O * outW * outW))return 0;
+  uint32_t out_pos=0;
+  for(uint16_t oc=0;oc<l.O;++oc){
+    if(!q_avr_read_at(f,l.weight_fn,(uint32_t)oc*n,(uint8_t*)q_avr_filter,n))return 0;
+    uint8_t record[12];
+    if(!q_avr_read_at(f,l.metadata_fn,(uint32_t)oc*12u,record,12))return 0;
+    const int32_t bias=q_avr_le32(record),mul=q_avr_le32(record+4),sh=q_avr_le32(record+8);
+    for(uint16_t py=0;py<outW;++py){
+      for(uint16_t base=0;base<outW;){
+        const uint8_t count=(outW-base<q_avr_io_bytes)?(uint8_t)(outW-base):q_avr_io_bytes;
+        if(!noodle_fs_open_read_into(f,input->file_path))return 0;
+        bool ok=true;
+        for(uint8_t bx=0;bx<count&&ok;++bx){
+          const uint16_t px=base+bx;
+          int32_t sum=0;int8_t vmax=-128;
+          for(uint16_t yy=0;yy<pool.M&&ok;++yy)for(uint16_t xx=0;xx<pool.M;++xx){
+            int8_t q;
+            if(!q_avr_conv_pixel(f,input,l,g.P0,py*pool.T+yy,
+                                 px*pool.T+xx,bias,mul,sh,&q)){ok=false;break;}
+            sum+=(int32_t)q;if(q>vmax)vmax=q;
+          }
+          q_avr_io[bx]=(uint8_t)(pool.mode==NOODLE_I8_POOL_MEAN?
+                       noodle_i8_average_pool_raw(sum,(int32_t)pool.M*pool.M):vmax);
+}
+        f.close();
+        if(!ok||!q_avr_write_at(f,out->file_path,out_pos,q_avr_io,count))return 0;
+        out_pos+=count;base+=count;
+      }
+    }
+  }
+  return noodle_i8_tensor_file_2d(out,l.O,outW,l.output_scale,l.output_zero_point)?outW:0;
+}
+static uint16_t q_avr_flat_file(NoodleTensor *input,NoodleTensor *out){
+  if(!input||!out||!input->file_path||!out->file_path||
+      input->rank!=NOODLE_TENSOR_2D||!q_avr_io||!q_avr_io_bytes||
+      strcmp(input->file_path,out->file_path)==0)return 0;
+  const uint32_t n=(uint32_t)input->C*input->W*input->W;
+  if(!n||n>UINT16_MAX)return 0;
+  NDL_File f;
+  if(!noodle_fs_prepare_output_into(f,out->file_path,n))return 0;
+  for(uint32_t base=0;base<n;base+=q_avr_io_bytes){
+    uint8_t count=(n-base<q_avr_io_bytes)?(uint8_t)(n-base):q_avr_io_bytes;
+    if(!noodle_fs_open_read_into(f,input->file_path))return 0;
+    bool ok=true;
+    for(uint8_t i=0;i<count;++i){
+      const uint32_t pos=base+i;
+      const uint16_t c=(uint16_t)(pos%input->C);
+      const uint16_t x=(uint16_t)((pos/input->C)%input->W);
+      const uint16_t y=(uint16_t)((pos/input->C/input->W)%input->W);
+      uint32_t off=((uint32_t)c*input->W+y)*input->W+x;
+      if(!q_avr_seek(f,off)){ok=false;break;}
+      const int v=f.read();if(v<0){ok=false;break;}
+      q_avr_io[i]=(uint8_t)v;
+    }
+    f.close();
+    if(!ok||!q_avr_write_at(f,out->file_path,base,q_avr_io,count))return 0;
+  }
+  return noodle_i8_tensor_file_1d(out,(uint16_t)n,1,input->scale,input->zero_point)?(uint16_t)n:0;
+}
+// Packed FCN with file- or SRAM-backed inputs, one SD handle at any time.
+// This uses caller-provided scratch and Noodle's quantized output path.
+static uint16_t q_avr_packed_fcn(NoodleTensor *input,const FCNFile &l,NoodleTensor *out){
+  if(!input||!out||input==out||!l.metadata_fn||!l.weight_fn||!l.O||
+     !q_avr_io||!q_avr_io_bytes||
+     !q_input_matches(input,l.input_scale,l.input_zero_point))return 0;
+  const uint16_t n=(uint16_t)noodle_tensor_size(input);
+  if(!n||(input->file_path && input->rank!=NOODLE_TENSOR_1D))return 0;
+  int8_t *dst=noodle_i8_tensor_require_vector(out,l.O,l.output_scale,l.output_zero_point);
+  if(!dst)return 0;
+  NDL_File f;
+  for(uint16_t oc=0;oc<l.O;++oc){
+    int32_t dot=0;
+    if(input->file_path){
+      for(uint16_t base=0;base<n;base+=q_avr_io_bytes){
+        uint8_t size=(n-base<q_avr_io_bytes)?(uint8_t)(n-base):q_avr_io_bytes;
+        if(!q_avr_read_at(f,input->file_path,base,q_avr_io,size))return 0;
+        if(!noodle_fs_open_read_into(f,l.weight_fn))return 0;
+        if(!q_avr_seek(f,(uint32_t)oc*n+base)){f.close();return 0;}
+        bool ok=true;
+        for(uint8_t k=0;k<size;++k){
+          int w=f.read();if(w<0){ok=false;break;}
+          dot+=((int32_t)(int8_t)q_avr_io[k]-l.input_zero_point)*(int8_t)(uint8_t)w;
+        }
+        f.close();if(!ok)return 0;
+      }
+    }else{
+      if(!input->buffer.data)return 0;
+      if(!noodle_fs_open_read_into(f,l.weight_fn))return 0;
+      if(!q_avr_seek(f,(uint32_t)oc*n)){f.close();return 0;}
+      bool ok=true;
+      for(uint16_t k=0;k<n;++k){
+        const int w=f.read();if(w<0){ok=false;break;}
+        dot+=((int32_t)input->buffer.data[k]-l.input_zero_point)*(int8_t)(uint8_t)w;
+      }
+      f.close();if(!ok)return 0;
+    }
+    uint8_t record[12];
+    if(!q_avr_read_at(f,l.metadata_fn,(uint32_t)oc*12u,record,12))return 0;
+    int64_t sum=(int64_t)dot+q_avr_le32(record);
+    int32_t acc=sum>INT32_MAX?INT32_MAX:(sum<INT32_MIN?INT32_MIN:(int32_t)sum);
+    dst[oc]=(int8_t)q_apply_output(acc,q_avr_le32(record+4),q_avr_le32(record+8),
+                       l.output_zero_point,l.activation_min,l.activation_max);
+  }
+  return l.O;
+}
+#else
+void noodle_i8_avr_bind_scratch(int8_t *,uint16_t,uint8_t *,uint8_t) {}
+#endif
+
 template <typename Layer>
 static uint16_t q_fused_conv2d(NoodleTensor *input, const Layer &l,
                                const NoodleI8Pool &pool, NoodleTensor *output) {
@@ -988,15 +1180,13 @@ static uint16_t q_fused_conv2d(NoodleTensor *input, const Layer &l,
                 acc, mult, shift, l.output_zero_point,
                 l.activation_min, l.activation_max));
             if (q > vmax) vmax = q;
-            sum += static_cast<int32_t>(q) - l.output_zero_point;
+            sum += static_cast<int32_t>(q);
           }
         }
         int8_t pooled = vmax;
         if (pool.mode == NOODLE_I8_POOL_MEAN) {
           const int32_t n = static_cast<int32_t>(pool.M) * pool.M;
-          const int32_t rounded = sum >= 0 ? (sum + n / 2) / n
-                                           : (sum - n / 2) / n;
-          pooled = noodle_i8_clamp(rounded + l.output_zero_point);
+          pooled = noodle_i8_average_pool_raw(sum, n);
         }
         if (!writer.put(pooled)) return 0;
       }
@@ -1013,7 +1203,18 @@ uint16_t noodle_i8_conv2d_fused(NoodleTensor *in, const ConvMem &l,
 }
 uint16_t noodle_i8_conv2d_fused(NoodleTensor *in, const Conv &l,
                                  const NoodleI8Pool &p, NoodleTensor *out) {
+#if defined(__AVR__) && defined(NOODLE_USE_SDFAT) && \
+    defined(NOODLE_INT8_AVR_LOW_MEMORY) && NOODLE_INT8_AVR_LOW_MEMORY && \
+    defined(NOODLE_INT8_AVR_SD_ONLY_CONV) && NOODLE_INT8_AVR_SD_ONLY_CONV
+  // Build-time specialization of the existing AVR SD operator.
+  // This target requires file-backed input/output and packed SD metadata.
+  return q_avr_fused_conv(in, l, p, out);
+#elif defined(NOODLE_USE_SDFAT) && defined(NOODLE_INT8_AVR_LOW_MEMORY) && NOODLE_INT8_AVR_LOW_MEMORY
+  if (l.metadata_fn) return q_avr_fused_conv(in, l, p, out);
   return q_fused_conv2d(in, l, p, out);
+#else
+  return q_fused_conv2d(in, l, p, out);
+#endif
 }
 uint16_t noodle_i8_conv2d_fused(NoodleTensor *in, const ConvProgmem &l,
                                  const NoodleI8Pool &p, NoodleTensor *out) {
@@ -1193,14 +1394,12 @@ static uint16_t q_fused_dwconv2d(NoodleTensor *input, const Layer &l,
                 acc, mult, shift, l.output_zero_point,
                 l.activation_min, l.activation_max));
             if (q > vmax) vmax = q;
-            sum += static_cast<int32_t>(q) - l.output_zero_point;
+            sum += static_cast<int32_t>(q);
           }
         int8_t pooled = vmax;
         if (pool.mode == NOODLE_I8_POOL_MEAN) {
           const int32_t n = static_cast<int32_t>(pool.M) * pool.M;
-          const int32_t rounded = sum >= 0 ? (sum + n / 2) / n
-                                           : (sum - n / 2) / n;
-          pooled = noodle_i8_clamp(rounded + l.output_zero_point);
+          pooled = noodle_i8_average_pool_raw(sum, n);
         }
         if (!writer.put(pooled)) return 0;
       }
@@ -1248,14 +1447,12 @@ uint16_t noodle_i8_pool2d_file(NoodleTensor *input, const NoodleI8Pool &pool,
             if (!reader.at(c, static_cast<uint16_t>(y * pool.T + ky),
                            static_cast<uint16_t>(x * pool.T + kx), &q)) return 0;
             if (q > vmax) vmax = q;
-            sum += static_cast<int32_t>(q) - input->zero_point;
+            sum += static_cast<int32_t>(q);
           }
         int8_t value = vmax;
         if (pool.mode == NOODLE_I8_POOL_MEAN) {
           const int32_t n = static_cast<int32_t>(pool.M) * pool.M;
-          const int32_t rounded = sum >= 0 ? (sum + n / 2) / n
-                                           : (sum - n / 2) / n;
-          value = noodle_i8_clamp(rounded + input->zero_point);
+          value = noodle_i8_average_pool_raw(sum, n);
         }
         if (!writer.put(value)) return 0;
       }
@@ -1267,6 +1464,10 @@ uint16_t noodle_i8_pool2d_file(NoodleTensor *input, const NoodleI8Pool &pool,
 // Preserve the original CHW -> pixel-major flattened tensor layout without
 // allocating the 1D intermediate when the target is file-backed.
 uint16_t noodle_i8_flat_file(NoodleTensor *input, NoodleTensor *output) {
+#if defined(NOODLE_USE_SDFAT) && defined(NOODLE_INT8_AVR_LOW_MEMORY) && NOODLE_INT8_AVR_LOW_MEMORY
+  if(input && input->file_path && output && output->file_path)
+    return q_avr_flat_file(input,output);
+#endif
   if (!input || !output || input == output ||
       input->rank != NOODLE_TENSOR_2D ||
       (!input->file_path && !input->buffer.data) ||
@@ -2247,6 +2448,16 @@ __attribute__((noinline))
 #endif
 uint16_t noodle_i8_fcn(NoodleTensor *input, const FCNFile &layer,
                        NoodleTensor *output) {
+#if defined(__AVR__) && defined(NOODLE_USE_SDFAT) && \
+    defined(NOODLE_INT8_AVR_LOW_MEMORY) && NOODLE_INT8_AVR_LOW_MEMORY && \
+    defined(NOODLE_INT8_AVR_SD_ONLY_PACKED_FCN) && NOODLE_INT8_AVR_SD_ONLY_PACKED_FCN
+  // Experimental target: all FCNFile layers use packed SD metadata.
+  // Use the existing Noodle operator without linking alternate FCNFile paths.
+  return q_avr_packed_fcn(input, layer, output);
+#else
+#if defined(NOODLE_USE_SDFAT) && defined(NOODLE_INT8_AVR_LOW_MEMORY) && NOODLE_INT8_AVR_LOW_MEMORY
+  if (layer.metadata_fn) return q_avr_packed_fcn(input,layer,output);
+#endif
   if (input && input->file_path)
     return q_fcn_file_input(input, layer, output);
   if (output && !output->file_path) {
@@ -2286,6 +2497,7 @@ uint16_t noodle_i8_fcn(NoodleTensor *input, const FCNFile &layer,
     return q_fcn_ram_to_ram_file_weights(input, layer, output, preopened);
   }
   return q_fcn_ram_input(input, layer, output);
+#endif  // NOODLE_INT8_AVR_SD_ONLY_PACKED_FCN
 }
 
 uint16_t noodle_i8_conv2d(NoodleTensor *input, const ConvProgmem &layer,

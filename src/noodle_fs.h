@@ -272,6 +272,99 @@ inline NDL_File noodle_fs_open_write(const char* path) {
 #endif
 }
 
+
+// Reference-based storage APIs for low-stack platforms. No returned File temporaries.
+// NOODLE_FS_PREALLOCATED=1: Codegen exports correctly sized activation files.
+// Operators never create, truncate, or probe those outputs during inference.
+// Missing files fail when the actual writer opens them.
+#ifndef NOODLE_FS_PREALLOCATED
+#define NOODLE_FS_PREALLOCATED 0
+#endif
+
+inline bool noodle_fs_open_read_into(NDL_File &file, const char *path) {
+  if (!path || !path[0]) return false;
+  path = noodle_norm_filename(path);
+#if defined(NOODLE_USE_NONE)
+  (void)file; (void)path;
+  return false;
+#elif defined(NOODLE_USE_SDFAT)
+  return file.open(path, O_RDONLY);
+#else
+  file = NOODLE_FS.open(path, FILE_READ);
+  return (bool)file;
+#endif
+}
+
+// Open existing file at the beginning for random-access updates. In
+// particular, do not use FILE_WRITE on SdFat: it may create/append/truncate.
+inline bool noodle_fs_open_write_existing_into(NDL_File &file,
+                                                const char *path) {
+  if (!path || !path[0]) return false;
+  path = noodle_norm_filename(path);
+#if defined(NOODLE_USE_NONE)
+  (void)file; (void)path;
+  return false;
+#elif defined(NOODLE_USE_SDFAT)
+  return file.open(path, O_RDWR);
+#else
+  // ESP-style filesystem backends accept fopen mode "r+" for existing-only,
+  // read/write access without create or truncation.
+  file = NOODLE_FS.open(path, "r+");
+  return (bool)file;
+#endif
+}
+
+// Existing-file, write-only variant for the serial input spool: no create,
+// truncate, append, or read permission requested. AVR-tested with O_WRITE.
+inline bool noodle_fs_open_write_only_existing_into(NDL_File &file,
+                                                     const char *path) {
+  if (!path || !path[0]) return false;
+  path = noodle_norm_filename(path);
+#if defined(NOODLE_USE_NONE)
+  (void)file; (void)path;
+  return false;
+#elif defined(NOODLE_USE_SDFAT)
+  return file.open(path, O_WRITE);
+#else
+  file = NOODLE_FS.open(path, "r+");
+  return (bool)file;
+#endif
+}
+
+// Prepare an output file without adding another live handle. With the
+// preallocated policy, preparation is performed at export time on the host;
+// do not open or check it from an operator's deep call stack on AVR.
+inline bool noodle_fs_prepare_output_into(NDL_File &file, const char *path,
+                                          uint32_t expected_size) {
+  if (!path || !path[0]) return false;
+#if NOODLE_FS_PREALLOCATED
+  (void)file;
+  (void)expected_size;
+  return true;
+#else
+  (void)expected_size;
+  path = noodle_norm_filename(path);
+#if defined(NOODLE_USE_NONE)
+  (void)file; (void)path;
+  return false;
+#elif defined(NOODLE_USE_SDFAT)
+  if (!file.open(path, O_RDWR | O_CREAT | O_TRUNC)) return false;
+#else
+  file = NOODLE_FS.open(path, FILE_WRITE);
+  if (!file) return false;
+#endif
+  file.close();
+  return true;
+#endif
+}
+
+// Convenience API for targets with sufficient stack. Low-memory AVR callers
+// should always use noodle_fs_prepare_output_into() with their live handle.
+inline bool noodle_fs_prepare_output(const char *path, uint32_t expected_size) {
+  NDL_File file;
+  return noodle_fs_prepare_output_into(file, path, expected_size);
+}
+
 /**
  * @brief Remove a file using the selected backend.
  * @ingroup noodle_fs
